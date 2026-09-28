@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+analisadorLexico.py
+
+# IDE
+.vscode/
+.idea/
+
+# Archivos generados
+*.o
+*.out   
