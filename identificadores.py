@@ -7,6 +7,9 @@ class Tokens:
                 #  El ?: un grupo no capturador
             ('STRING', r'(?:"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\')'),
             ('DOUBLE', r'\d+(?:\.\d+)?'),
+                        # Operadores lógicos de R:  &&  (y)   ||  (o)   y también & y | (versión de un solo símbolo)
+            ('OP_AND', r'&&|&'),
+            ('OP_OR', r'\|\||\|'),
             # Palabras reservadas
                 # El \b es el limite de palabras
             ('PR_IF', r'\bif\b'),
@@ -22,7 +25,7 @@ class Tokens:
             ('CONTENEDOR', r'\bc(?=\()'),
             ('FUNCION', r'[a-zA-Z_]\w*(?=\()'),
             # Variable
-            ('VARIABLE', r'[a-zA-Z_][a-z_A-Z.0-9]*'),
+            ('VARIABLE', r'[a-zA-Z_][a-z_A-Z\.0-9]*'),
             # Simbolos
             ('SB_MENOR_IGUAL', r'<='),
             ('SB_MAYOR_IGUAL', r'>='),
@@ -46,7 +49,7 @@ class Tokens:
             ('CORCHETE_DER', r'\]'),
             ('SEPARADOR', r','),
             # Espacios y cosas desconocidas
-            ('SALTO_LINEA', r'\n'),
+            ('SALTO_LINEA', r'\r?\n'),
             ('ESPACIO', r'[ \t]+'),
             ('PUNTO', r'\.'),
             ('DESCONOCIDO', r'.'),

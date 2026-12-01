@@ -44,7 +44,7 @@ def tokenizar(codigo, reglas_lexicas, familia_patron):
 
         tokens.append((familia, lexema, linea_actual))
     return tokens
-
+    
 def analizar_archivo(ruta_archivo, reglas_lexicas, familia_patron):
     # Funcion que realiza el llamado a la Tokenizacion y abre el archivo prueba 
     archivo = open(ruta_archivo, 'r', encoding='utf-8')
@@ -76,5 +76,4 @@ try:
 # Captura cualquier error léxico reportado por la función tokenizar
 except ValueError as error:
     print(error)
-
 
