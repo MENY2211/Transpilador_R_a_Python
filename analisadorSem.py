@@ -1,7 +1,6 @@
 import sys
 from analisadorLex import tokenizar, reglas_lexicas, familia_patron
-from analisadorSin import analizar_sintaxis
-from verificador import analizar_codigo, imprimir_reporte
+from analisadorSin import analizar_sintaxis, imprimir_lineas, linea_lexica, ErrorSintactico
 
 def es_contenedor(tipo):
     return tipo is not None and tipo.endswith('[]')
@@ -30,7 +29,6 @@ class TablaSimbolos:
     def __init__(self):
         self.ambitos = [{}]       # pila de diccionarios: el último es el ámbito actual
         self.nombres = ['global']
-        self.historial = []       # (ámbito, nombre, tipo, línea) para mostrar la tabla al final
 
     def entrar(self, nombre):
         self.ambitos.append({})
@@ -43,8 +41,6 @@ class TablaSimbolos:
     def declarar(self, nombre, tipo, linea, parametros=None):
         # Si ya existe en este ámbito se actualiza (en R una variable puede cambiar de valor)
         self.ambitos[-1][nombre] = {'tipo': tipo, 'linea': linea, 'parametros': parametros}
-        self.historial = [h for h in self.historial if not (h[0] == self.nombres[-1] and h[1] == nombre)]
-        self.historial.append((self.nombres[-1], nombre, tipo, linea, parametros))
 
     def buscar(self, nombre):
         # Primero en el ámbito actual, luego hacia afuera (hasta el global)
@@ -58,14 +54,25 @@ class TablaSimbolos:
 #  ANALIZADOR SEMÁNTICO: recorre el árbol del sintáctico
 # ==============================================================
 class AnalizadorSemantico:
-    def __init__(self):
+    def __init__(self, tipo_retorno=None):
         self.tabla = TablaSimbolos()
         self.errores = []         # (línea, mensaje)
         self.en_funcion = 0       # >0 cuando estamos dentro del cuerpo de una función
         self.pendientes = []      # funciones globales: su cuerpo se revisa al final
+        self.tipo_retorno = tipo_retorno or {}   # función -> tipo que devuelve (de la pasada anterior)
+        self.retornos_vistos = {}                # función -> tipos de sus return
+        self.pila_funciones = []                 # función cuyo cuerpo se está revisando
 
     def error(self, linea, mensaje):
         self.errores.append((linea, mensaje))
+
+    def tipos_de_retorno(self):
+        # Tipo que devuelve cada función: solo si TODOS sus return dan el mismo tipo conocido
+        resultado = {}
+        for nombre, tipos in self.retornos_vistos.items():
+            if None not in tipos and len(set(tipos)) == 1:
+                resultado[nombre] = tipos[0]
+        return resultado
 
     # ---------------- programa y sentencias ----------------
     def analizar(self, arbol):
@@ -92,12 +99,14 @@ class AnalizadorSemantico:
         elif tipo == 'Return':
             if self.en_funcion == 0:
                 self.error(nodo.linea, "'return' solo se puede usar dentro de una función")
-            self.expresion(nodo.hijos[0])
+            t = self.expresion(nodo.hijos[0])
+            if self.pila_funciones:
+                self.retornos_vistos.setdefault(self.pila_funciones[-1], []).append(t)
         elif tipo == 'Bloque':
             for hijo in nodo.hijos:
                 self.sentencia(hijo)
         else:
-            self.expresion(nodo)      # por ejemplo una llamada suelta:  f(1, 2)
+            self.expresion(nodo)      # por ejemplo un c(1, 2) suelto
 
     # ---------------- asignación ----------------
     def asignacion(self, nodo):
@@ -157,8 +166,10 @@ class AnalizadorSemantico:
         for p in parametros.hijos:
             self.tabla.declarar(p.valor, None, p.linea)     # su tipo depende de quien llame
         self.en_funcion += 1
+        self.pila_funciones.append(nombre)
         for sentencia in cuerpo.hijos:
             self.sentencia(sentencia)
+        self.pila_funciones.pop()
         self.en_funcion -= 1
         self.tabla.salir()
 
@@ -195,11 +206,8 @@ class AnalizadorSemantico:
             tipo_variable = 'double'
         else:
             t = self.expresion(rango)
-            if es_contenedor(t):
-                tipo_variable = elemento_de(t)
-            elif t is not None:
-                self.error(rango.linea, "el for solo puede recorrer un rango (1:n) o un contenedor, no " +
-                           nombre_tipo(t))
+            # en R, for recorre un contenedor o un solo valor (una vuelta)
+            tipo_variable = elemento_de(t) if es_contenedor(t) else t
 
         self.tabla.declarar(variable.valor, tipo_variable, variable.linea)
         self.sentencia(cuerpo)
@@ -236,8 +244,6 @@ class AnalizadorSemantico:
             der = self.expresion(nodo.hijos[1])
             self.exigir_double(izq, nodo.linea, "el operador '" + nodo.valor + "'")
             self.exigir_double(der, nodo.linea, "el operador '" + nodo.valor + "'")
-            if nodo.valor == '/' and nodo.hijos[1].tipo == 'Double' and float(nodo.hijos[1].valor) == 0:
-                self.error(nodo.linea, "división entre cero")
             return 'double'
 
         if tipo == 'Indice':
@@ -247,9 +253,7 @@ class AnalizadorSemantico:
             return self.contenedor(nodo)
 
         if tipo == 'Length':
-            t = self.expresion(nodo.hijos[0])
-            if t is not None and t != 'string' and not es_contenedor(t):
-                self.error(nodo.linea, "length necesita un contenedor o un string, no " + nombre_tipo(t))
+            self.expresion(nodo.hijos[0])      # en R, length acepta cualquier valor
             return 'double'
 
         if tipo == 'Llamada':
@@ -308,25 +312,29 @@ class AnalizadorSemantico:
         elif simbolo['parametros'] != len(nodo.hijos):
             self.error(nodo.linea, "la función '" + nodo.valor + "' recibe " + str(simbolo['parametros']) +
                        " argumento(s) pero se llamó con " + str(len(nodo.hijos)))
+        if simbolo is not None and simbolo['tipo'] == 'funcion':
+            return self.tipo_retorno.get(nodo.valor)    # lo que devuelve su return, si se sabe
         return None
 
 
 def analizar_semantica(arbol):
-    analizador = AnalizadorSemantico()
-    errores = analizador.analizar(arbol)
-    return errores, analizador.tabla
+    # Se revisa varias veces: cada pasada aprende qué tipo devuelve cada función
+    # y la siguiente lo usa. Se detiene cuando ya no cambia nada.
+    retornos = {}
+    for _ in range(5):
+        analizador = AnalizadorSemantico(retornos)
+        errores = analizador.analizar(arbol)
+        nuevos = analizador.tipos_de_retorno()
+        if nuevos == retornos:
+            break
+        retornos = nuevos
+    return errores
 
 
 # ==============================================================
 #  REPORTE
 # ==============================================================
-def descripcion_simbolo(tipo, parametros):
-    if tipo == 'funcion':
-        return 'función de ' + str(parametros) + ' parámetro(s)'
-    return nombre_tipo(tipo)
-
-
-def imprimir_semantico(lineas, errores, tabla):
+def imprimir_semantico(lineas, errores):
     por_linea = {}
     for linea, mensaje in errores:
         por_linea.setdefault(linea, []).append(mensaje)
@@ -342,11 +350,6 @@ def imprimir_semantico(lineas, errores, tabla):
         for mensaje in por_linea.get(numero, []):
             print(' ' * 21 + '-> Error semántico: ' + mensaje)
 
-    print('\nTABLA DE SÍMBOLOS\n')
-    print('  ' + 'Ámbito'.ljust(12) + 'Nombre'.ljust(14) + 'Tipo'.ljust(26) + 'Línea')
-    for ambito, nombre, tipo, linea, parametros in tabla.historial:
-        print('  ' + ambito.ljust(12) + nombre.ljust(14) + descripcion_simbolo(tipo, parametros).ljust(26) + str(linea))
-
     if errores:
         print('\nRESULTADO: ' + str(len(errores)) + ' error(es) semántico(s).\n')
     else:
@@ -356,7 +359,7 @@ def imprimir_semantico(lineas, errores, tabla):
 # ------------------------------------------------------------
 # Punto de entrada:
 #     python analisadorSemantico.py archivo.txt
-# Primero corre el léxico y el sintáctico; solo si pasan, hace el semántico.
+# Corre léxico -> sintáctico -> semántico. Se detiene en el primer error.
 # Si no le das archivo, usa prueba.txt
 # ------------------------------------------------------------
 if __name__ == '__main__':
@@ -365,18 +368,19 @@ if __name__ == '__main__':
 
     try:
         with open(ruta, 'r', encoding='utf-8') as archivo:
-            codigo = archivo.read()
+            codigo = archivo.read().replace('\r\n', '\n')
     except FileNotFoundError:
         print("No se encontró el archivo '" + ruta + "'")
         sys.exit(1)
 
-    resultado = analizar_codigo(codigo)
-    if resultado['lexico'] is not None or resultado['errores']:
-        imprimir_reporte(resultado)
-        print('Corrige primero los errores léxicos/sintácticos; el semántico necesita un programa bien escrito.\n')
+    try:
+        arbol = analizar_sintaxis(tokenizar(codigo, reglas_lexicas, familia_patron))
+    except ValueError as error:                      # error léxico
+        imprimir_lineas(codigo, error, linea_lexica(codigo))
+        sys.exit(1)
+    except ErrorSintactico as error:
+        imprimir_lineas(codigo, error)
         sys.exit(1)
 
-    codigo_limpio = '\n'.join(resultado['lineas'])
-    arbol = analizar_sintaxis(tokenizar(codigo_limpio, reglas_lexicas, familia_patron))
-    errores, tabla = analizar_semantica(arbol)
-    imprimir_semantico(resultado['lineas'], errores, tabla)
+    errores = analizar_semantica(arbol)
+    imprimir_semantico(codigo.split('\n'), errores)

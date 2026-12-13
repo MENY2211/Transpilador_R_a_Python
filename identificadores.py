@@ -3,15 +3,17 @@ class Tokens:
         self.familia_patron = [
             # Comentario de una Linea
             ('COMENTARIO', r'#.*'),
-            # Acepta los dos tipos de strings
-                #  El ?: un grupo no capturador
-            ('STRING', r'(?:"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\')'),
+            # Acepta los dos tipos de strings (comillas dobles o simples)
+            # El ?: es un grupo que NO captura
+            # El \n dentro de [^...] evita que un string cruce renglones
+            ('STRING', r'(?:"[^"\\\n]*(?:\\.[^"\\\n]*)*"|\'[^\'\\\n]*(?:\\.[^\'\\\n]*)*\')'),
             ('DOUBLE', r'\d+(?:\.\d+)?'),
-                        # Operadores lógicos de R:  &&  (y)   ||  (o)   y también & y | (versión de un solo símbolo)
+            # Operadores lógicos de R:  &&  (y)   ||  (o)   y también & y | (versión de un solo símbolo)
+            # Van ANTES de los símbolos sueltos para que '&' y '|' no se lean como un carácter desconocido
             ('OP_AND', r'&&|&'),
             ('OP_OR', r'\|\||\|'),
             # Palabras reservadas
-                # El \b es el limite de palabras
+            # El \b es el limite de palabras
             ('PR_IF', r'\bif\b'),
             ('PR_ELSE', r'\belse\b'),
             ('PR_FOR', r'\bfor\b'),
@@ -21,11 +23,11 @@ class Tokens:
             ('PR_PRINT', r'\bprint(?=\()'),
             ('PR_LENGTH', r'\blength(?=\()'),
             # Contenedor y funciones
-                # El ?= Comprueba si el patrón especificado está justo después de la posición actual
+            # El ?= comprueba si el patrón está justo después de la posición actual
             ('CONTENEDOR', r'\bc(?=\()'),
             ('FUNCION', r'[a-zA-Z_]\w*(?=\()'),
             # Variable
-            ('VARIABLE', r'[a-zA-Z_][a-z_A-Z\.0-9]*'),
+            ('VARIABLE', r'[a-zA-Z_][a-z_A-Z.0-9]*'),
             # Simbolos
             ('SB_MENOR_IGUAL', r'<='),
             ('SB_MAYOR_IGUAL', r'>='),
@@ -39,7 +41,7 @@ class Tokens:
             ('OP_RESTA', r'-'),
             ('OP_MULT', r'\*'),
             ('OP_DIV', r'/'),
-            ('OP_DOS_PUNTOS', r':'),  
+            ('OP_DOS_PUNTOS', r':'),
             # Llaves
             ('PARENTESIS_IZQ', r'\('),
             ('PARENTESIS_DER', r'\)'),
@@ -49,6 +51,7 @@ class Tokens:
             ('CORCHETE_DER', r'\]'),
             ('SEPARADOR', r','),
             # Espacios y cosas desconocidas
+            # El \r? permite archivos con saltos de linea estilo Windows (\r\n)
             ('SALTO_LINEA', r'\r?\n'),
             ('ESPACIO', r'[ \t]+'),
             ('PUNTO', r'\.'),
@@ -60,10 +63,9 @@ class Tokens:
         # Etiqueta o Nombra las expresiones
         for i in self.familia_patron:
             familia = i[0]
-            patron= i[1]
+            patron = i[1]
             grupo_nombrado = "(?P<" + familia + ">" + patron + ")"
             lista_patrones.append(grupo_nombrado)
-            "print(lista_patrones)"
 
         reglas_lexicas = ""
         es_primer_elemento = True
@@ -72,8 +74,6 @@ class Tokens:
             if es_primer_elemento:
                 reglas_lexicas = i
                 es_primer_elemento = False
-                "print(patron)"
             else:
-                reglas_lexicas = reglas_lexicas +"|"+ i
-        "print(reglas_lexicas)"
-        return reglas_lexicas # Devuelve un string
+                reglas_lexicas = reglas_lexicas + "|" + i
+        return reglas_lexicas  # Devuelve un string

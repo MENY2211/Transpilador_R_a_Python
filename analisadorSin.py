@@ -1,13 +1,16 @@
 import sys
+import io
+import contextlib
+import regex as re
 from analisadorLex import analizar_archivo, tokenizar, reglas_lexicas, familia_patron
 
+# Se lanza cuando los tokens no respetan la gramática
 class ErrorSintactico(Exception):
-    """Error que se lanza cuando los tokens no respetan la gramática."""
     pass
 
 
 def tipo_de_nodo(nodo):
-    # Regresa el tipo de dato de una expresión: 'double', 'string', o None
+    # Tipo de una expresión: 'double', 'string' o None (no se sabe)
     if nodo.tipo == 'Double':
         return 'double'
     if nodo.tipo == 'String':
@@ -17,7 +20,7 @@ def tipo_de_nodo(nodo):
     if nodo.tipo == 'Negativo' or nodo.tipo == 'Agrupacion':
         return tipo_de_nodo(nodo.hijos[0])
     if nodo.tipo == 'Operacion':
-        # una operación entre dos doubles da un double
+        # double (+ - * /) double = double
         if tipo_de_nodo(nodo.hijos[0]) == 'double' and tipo_de_nodo(nodo.hijos[1]) == 'double':
             return 'double'
         return None
@@ -31,8 +34,7 @@ def tipo_de_nodo(nodo):
 
 
 def revisar_tipos_contenedor(elementos):
-    # Regla: un contenedor c() es de UN solo tipo (todo double o todo string).
-
+    # Regla: un c() es de un solo tipo; regresa (línea, mensaje) si mezcla
     tipo_base = None
     for elemento in elementos:
         tipo = tipo_de_nodo(elemento)
@@ -47,8 +49,8 @@ def revisar_tipos_contenedor(elementos):
     return None
 
 
+# Nodo del árbol: tipo, valor opcional e hijos
 class Nodo:
-    """Un nodo del árbol sintáctico: un tipo, un valor opcional y sus hijos."""
 
     def __init__(self, tipo, valor=None, hijos=None, linea=None):
         self.tipo = tipo
@@ -57,7 +59,7 @@ class Nodo:
         self.linea = linea
 
     def mostrar(self, nivel=0):
-        # Cada nivel del árbol se imprime con 4 espacios más de sangría
+        # 4 espacios de sangría por nivel
         sangria = "    " * nivel
         if self.valor is not None:
             texto = sangria + self.tipo + ": " + str(self.valor)
@@ -73,20 +75,18 @@ class Parser:
     COMPARADORES = ('SB_IGUALDAD', 'SB_DIFERENTE', 'SB_MENOR_QUE',
                     'SB_MAYOR_QUE', 'SB_MENOR_IGUAL', 'SB_MAYOR_IGUAL')
 
-    # Regla del profesor: las funciones aceptan de 0 a 2 argumentos
+    # Regla: las funciones aceptan de 0 a 2 argumentos
     MAX_ARGUMENTOS_FUNCION = 2
 
     def __init__(self, tokens):
-        # El lexer deja los COMENTARIO como tokens; al parser no le sirven,
-        # así que los quitamos antes de empezar.
+        # Los comentarios no le sirven al parser
         self.tokens = [t for t in tokens if t[0] != 'COMENTARIO']
-        self.pos = 0  # posición del token que estamos revisando
+        self.pos = 0                # token que se está revisando
+        self.inicio_sentencia = 0   # dónde empezó la sentencia actual
 
-    # ----------------------------------------------------------
-    # Herramientas básicas para moverse por la lista de tokens
-    # ----------------------------------------------------------
+    # --- Manejo de tokens ---
     def actual(self):
-        # Regresa el token actual, o None si ya no quedan tokens
+        # Token actual, o None si ya no hay
         if self.pos < len(self.tokens):
             return self.tokens[self.pos]
         return None
@@ -94,11 +94,11 @@ class Parser:
     def familia_actual(self):
         token = self.actual()
         if token is None:
-            return 'EOF'  # EOF = End Of File (fin del archivo)
+            return 'EOF'  # fin del archivo
         return token[0]
 
     def avanzar(self):
-        # Consume el token actual y lo regresa
+        # Consume y regresa el token actual
         token = self.tokens[self.pos]
         self.pos += 1
         return token
@@ -109,15 +109,21 @@ class Parser:
         return self.tokens[-1][2]
 
     def error_en(self, token, mensaje):
-        raise ErrorSintactico(
-            "Error sintáctico en la línea " + str(token[2]) + ": " + mensaje)
+        # Lanza el error con su número de línea
+        linea = token[2]
+        # Sentencia incompleta ("y = x +"): el error es del renglón donde quedó
+        if (self.pos < len(self.tokens) and token is self.tokens[self.pos]
+                and self.pos > self.inicio_sentencia
+                and self.tokens[self.pos - 1][2] < linea):
+            linea = self.tokens[self.pos - 1][2]
+        raise ErrorSintactico("Error sintáctico en la línea " + str(linea) + ": " + mensaje)
 
     def error_fin_archivo(self, mensaje):
         raise ErrorSintactico(
             "Error sintáctico en la línea " + str(self.linea_ultimo_token()) + ": " + mensaje)
 
     def esperar(self, familia, descripcion):
-        # Exige que el token actual sea de cierta familia; si no, error.
+        # Exige un token de esa familia; si no, error
         token = self.actual()
         if token is None:
             self.error_fin_archivo("se esperaba " + descripcion + " pero se llegó al final del archivo")
@@ -126,28 +132,22 @@ class Parser:
         return self.avanzar()
 
     def verificar_fin_de_sentencia(self):
-        # Una sentencia termina cuando la siguiente palabra ya no puede seguir
-        # a la expresión. No importa si está en el mismo renglón o en otro:
-        # todo el programa puede ir en UNA sola línea, por ejemplo:
-        #     x = 1 y = 2 for(i in 1:3){ print(i) }
-        # Lo único que se vigila aquí es una comparación fuera de un if.
+        # Regla: cada sentencia en su propia línea (la '}' sí puede ir pegada)
         siguiente = self.actual()
         if siguiente is None or siguiente[0] == 'LLAVE_DER':
             return
         if siguiente[0] in self.COMPARADORES or siguiente[0] in ('OP_AND', 'OP_OR'):
             self.error_en(siguiente, "las comparaciones y los operadores lógicos (&&, ||) solo se pueden "
                                      "usar dentro de un if (se encontró '" + siguiente[1] + "')")
+        if siguiente[2] == self.tokens[self.pos - 1][2]:
+            self.error_en(siguiente, "cada sentencia debe ir en su propia línea "
+                                     "(se encontró '" + siguiente[1] + "' pegado a la sentencia anterior)")
 
     def misma_linea_que_anterior(self):
-        # Sirve para que un operador al INICIO de un renglón nuevo no se
-        # "pegue" a la expresión del renglón anterior:
-        #     x = 5
-        #     -3        <- esto NO es 5 - 3, es una sentencia nueva (y errónea)
+        # Evita que un '-3' en renglón nuevo se pegue a la línea anterior
         return self.actual()[2] == self.tokens[self.pos - 1][2]
 
-    # ----------------------------------------------------------
-    # programa y sentencias
-    # ----------------------------------------------------------
+    # --- Programa y sentencias ---
     def programa(self):
         sentencias = []
         while self.actual() is not None:
@@ -155,6 +155,8 @@ class Parser:
         return Nodo('Programa', hijos=sentencias)
 
     def sentencia(self):
+        # Elige la regla según la primera palabra
+        self.inicio_sentencia = self.pos
         familia = self.familia_actual()
         token = self.actual()
 
@@ -169,11 +171,13 @@ class Parser:
         elif familia == 'VARIABLE':
             nodo = self.asignacion()
         elif familia == 'FUNCION':
-            nodo = self.llamada_funcion()
+            # toda función devuelve un valor: la llamada se guarda en una variable
+            self.error_en(token, "la llamada a una función debe guardarse en una variable "
+                                 "(x = " + token[1] + "(...))")
         elif familia == 'PR_FUNCTION':
             nodo = self.definicion_funcion()
         elif familia == 'CONTENEDOR':
-            # un contenedor suelto en su propio renglón:  c(3, 34, 4)
+            # contenedor suelto:  c(3, 34, 4)
             nodo = self.factor()
         elif familia == 'PR_ELSE':
             self.error_en(token, "'else' sin un 'if' anterior")
@@ -187,23 +191,24 @@ class Parser:
         return nodo
 
     def bloque(self):
+        # { sentencias }
         llave = self.esperar('LLAVE_IZQ', "'{' para abrir el bloque")
         sentencias = []
         while self.familia_actual() != 'LLAVE_DER':
             if self.actual() is None:
                 self.error_fin_archivo("falta cerrar con '}' el bloque que se abrió en la línea " + str(llave[2]))
             sentencias.append(self.sentencia())
-        self.esperar('LLAVE_DER', "'}'")
-        return Nodo('Bloque', hijos=sentencias, linea=llave[2])
+        cierre = self.esperar('LLAVE_DER', "'}'")
+        nodo = Nodo('Bloque', hijos=sentencias, linea=llave[2])
+        nodo.fin = cierre[2]      # línea del '}' (la usa el semántico)
+        return nodo
 
-    # ----------------------------------------------------------
-    # asignación
-    # ----------------------------------------------------------
+    # --- Asignación ---
     def asignacion(self):
         variable = self.esperar('VARIABLE', "el nombre de una variable")
         destino = Nodo('Variable', variable[1], linea=variable[2])
 
-        # Asignar a una posición de un contenedor:  v[2] = 5
+        # Posición de un contenedor:  v[2] = 5
         if self.familia_actual() == 'CORCHETE_IZQ':
             self.avanzar()
             indice = self.expresion()
@@ -212,7 +217,7 @@ class Parser:
 
         self.esperar('SB_ASIGNACION', "'=' (la asignación solo usa '=')")
 
-        # El lado derecho puede ser una función nueva o una expresión normal
+        # Lado derecho: una función o una expresión
         if self.familia_actual() == 'PR_FUNCTION':
             valor = self.definicion_funcion()
         else:
@@ -220,9 +225,7 @@ class Parser:
 
         return Nodo('Asignacion', hijos=[destino, valor], linea=variable[2])
 
-    # ----------------------------------------------------------
-    # if / else
-    # ----------------------------------------------------------
+    # --- if / else ---
     def sentencia_if(self):
         token_if = self.esperar('PR_IF', "'if'")
         self.esperar('PARENTESIS_IZQ', "'(' después de if")
@@ -234,7 +237,7 @@ class Parser:
         if self.familia_actual() == 'PR_ELSE':
             self.avanzar()
             if self.familia_actual() == 'PR_IF':
-                # else if: se trata como un 'else' que contiene otro if
+                # else if = un else que contiene otro if
                 hijos.append(Nodo('Else', hijos=[self.sentencia_if()]))
             else:
                 hijos.append(Nodo('Else', hijos=[self.bloque()]))
@@ -242,8 +245,7 @@ class Parser:
         return Nodo('If', hijos=hijos, linea=token_if[2])
 
     def condicion(self):
-        # La condición del if une comparaciones con || (menor prioridad) y && (mayor):
-        #     a < 1 && b > 2 || c == 3     se lee como     (a < 1 && b > 2) || (c == 3)
+        # Une comparaciones con || (menor prioridad) y && (mayor)
         nodo = self.condicion_and()
         while self.familia_actual() == 'OP_OR':
             operador = self.avanzar()
@@ -252,6 +254,7 @@ class Parser:
         return nodo
 
     def condicion_and(self):
+        # comparaciones unidas con &&
         nodo = self.comparacion()
         while self.familia_actual() == 'OP_AND':
             operador = self.avanzar()
@@ -260,7 +263,7 @@ class Parser:
         return nodo
 
     def comparacion(self):
-        # UNA comparación:  expresion  COMPARADOR  expresion
+        # Una comparación:  expresion COMPARADOR expresion
         izquierda = self.expresion()
 
         token = self.actual()
@@ -278,9 +281,7 @@ class Parser:
 
         return Nodo('Comparacion', operador[1], hijos=[izquierda, derecha], linea=operador[2])
 
-    # ----------------------------------------------------------
-    # for
-    # ----------------------------------------------------------
+    # --- for ---
     def sentencia_for(self):
         token_for = self.esperar('PR_FOR', "'for'")
         self.esperar('PARENTESIS_IZQ', "'(' después de for")
@@ -293,7 +294,7 @@ class Parser:
                     linea=token_for[2])
 
     def rango(self):
-        # Acepta un rango (1:10) o cualquier expresión (v, c(1,2,3), length(v)...)
+        # Un rango (1:10) o una expresión (v, c(1,2,3)...)
         inicio = self.expresion()
         if self.familia_actual() == 'OP_DOS_PUNTOS':
             dos_puntos = self.avanzar()
@@ -301,9 +302,7 @@ class Parser:
             return Nodo('Rango', hijos=[inicio, fin], linea=dos_puntos[2])
         return inicio
 
-    # ----------------------------------------------------------
-    # print y return
-    # ----------------------------------------------------------
+    # --- print y return ---
     def sentencia_print(self):
         token = self.esperar('PR_PRINT', "'print'")
         self.esperar('PARENTESIS_IZQ', "'(' después de print")
@@ -318,9 +317,7 @@ class Parser:
         self.esperar('PARENTESIS_DER', "')' para cerrar return")
         return Nodo('Return', hijos=[valor], linea=token[2])
 
-    # ----------------------------------------------------------
-    # funciones
-    # ----------------------------------------------------------
+    # --- Funciones ---
     def definicion_funcion(self):
         token = self.esperar('PR_FUNCTION', "'function'")
         self.esperar('PARENTESIS_IZQ', "'(' después de function")
@@ -340,11 +337,13 @@ class Parser:
 
         self.esperar('PARENTESIS_DER', "')' para cerrar los parámetros de la función")
         cuerpo = self.bloque()
+        # Regla: toda función termina con un return
+        if not cuerpo.hijos or cuerpo.hijos[-1].tipo != 'Return':
+            self.error_en(('LLAVE_DER', '}', cuerpo.fin), "toda función debe terminar con un return(...)")
         return Nodo('Funcion', hijos=[Nodo('Parametros', hijos=parametros), cuerpo], linea=token[2])
 
     def argumentos(self, maximo, nombre):
-        # Lee '(' expresion, expresion ... ')'  y regresa la lista de expresiones.
-        # 'maximo' es cuántos argumentos se permiten (None = sin límite).
+        # Lee '(' expr, expr ')' ; 'maximo' = argumentos permitidos (None = sin límite)
         self.esperar('PARENTESIS_IZQ', "'(' después de " + nombre)
         lista = []
         if self.familia_actual() != 'PARENTESIS_DER':
@@ -366,11 +365,9 @@ class Parser:
         lista = self.argumentos(self.MAX_ARGUMENTOS_FUNCION, token[1])
         return Nodo('Llamada', token[1], hijos=lista, linea=token[2])
 
-    # ----------------------------------------------------------
-    # expresiones (el orden de estas 3 funciones define la precedencia)
-    # ----------------------------------------------------------
+    # --- Expresiones (el orden define la precedencia) ---
     def expresion(self):
-        # suma y resta (la menor prioridad)
+        # suma y resta (menor prioridad)
         nodo = self.termino()
         while self.familia_actual() in ('OP_SUMA', 'OP_RESTA') and self.misma_linea_que_anterior():
             operador = self.avanzar()
@@ -379,7 +376,7 @@ class Parser:
         return nodo
 
     def termino(self):
-        # multiplicación y división (mayor prioridad que suma y resta)
+        # * y / (mayor prioridad)
         nodo = self.factor()
         while self.familia_actual() in ('OP_MULT', 'OP_DIV') and self.misma_linea_que_anterior():
             operador = self.avanzar()
@@ -388,7 +385,7 @@ class Parser:
         return nodo
 
     def factor(self):
-        # Las piezas más pequeñas de una expresión
+        # Piezas básicas: número, texto, variable, ( ), -x, c(), length, llamada
         familia = self.familia_actual()
         token = self.actual()
 
@@ -417,7 +414,7 @@ class Parser:
             return Nodo('Agrupacion', hijos=[interior], linea=token[2])
 
         if familia == 'OP_RESTA':
-            # Número negativo (ya no es tarea del lexer decidir si '-' es resta o signo)
+            # signo negativo
             self.avanzar()
             operando = self.factor()
             return Nodo('Negativo', hijos=[operando], linea=token[2])
@@ -425,7 +422,7 @@ class Parser:
         if familia == 'CONTENEDOR':
             self.avanzar()
             lista = self.argumentos(None, 'c')
-            # Regla: el contenedor es de un solo tipo (double o string)
+            # Regla: c() de un solo tipo
             problema = revisar_tipos_contenedor(lista)
             if problema is not None:
                 self.error_en(('CONTENEDOR', 'c', problema[0]), problema[1])
@@ -447,31 +444,77 @@ class Parser:
                              "pero se encontró '" + token[1] + "'")
 
 
+# Recibe los tokens y regresa el árbol sintáctico
 def analizar_sintaxis(tokens):
     parser = Parser(tokens)
     return parser.programa()
 
 
-# ------------------------------------------------------------
-# Punto de entrada:  python analisadorSintactico.py [archivo.txt]
-# Si no le das archivo, usa prueba.txt
-# ------------------------------------------------------------
+def linea_lexica(codigo):
+    # Línea donde falla el léxico (prueba renglón por renglón)
+    for numero, texto in enumerate(codigo.split('\n'), 1):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):   # silencia al lexer
+                tokenizar(texto.rstrip('\r'), reglas_lexicas, familia_patron)
+        except ValueError:
+            return numero
+    return None
+
+
+def imprimir_lineas(codigo, error=None, linea_error=None):
+    # Imprime  Línea N [OK] texto ; se detiene en la línea con error
+    lineas = codigo.split('\n')
+    if error is not None and linea_error is None:
+        coincidencia = re.search(r"línea (\d+)", str(error))
+        linea_error = int(coincidencia.group(1)) if coincidencia else len(lineas)
+
+    print('\nVERIFICACIÓN LÍNEA POR LÍNEA\n')
+    total = 0
+    for numero, texto in enumerate(lineas, 1):
+        if linea_error is not None and numero > linea_error:
+            break
+        texto = texto.rstrip('\r').rstrip()
+        if texto.strip() == '':
+            continue
+        total += not texto.strip().startswith('#')
+        if numero == linea_error:
+            print('Línea ' + str(numero).rjust(3) + '  ' + '[ERROR]'.ljust(9) + ' ' + texto)
+            mensaje = str(error)
+            if mensaje.startswith('Error sintáctico'):
+                mensaje = mensaje.split(': ', 1)[1]
+                # los "se esperaba..." salen solo como "Error sintáctico"
+                mensaje = 'Error sintáctico' if mensaje.startswith('se esperaba') else mensaje
+            print(' ' * 21 + '-> ' + mensaje)
+        else:
+            print('Línea ' + str(numero).rjust(3) + '  ' + '[OK]'.ljust(9) + ' ' + texto)
+
+    if error is None:
+        print('\nRESULTADO: correcto. ' + str(total) + ' líneas de código verificadas, sin errores.\n')
+    else:
+        print('\nEl análisis se detuvo en la línea ' + str(linea_error) + '.\n')
+
+
+# Uso:  python analisadorSin.py archivo.txt [--arbol]   (sin archivo usa prueba.txt)
 if __name__ == '__main__':
-    ruta = 'prueba.txt'
-    if len(sys.argv) > 1:
-        ruta = sys.argv[1]
+    argumentos = [a for a in sys.argv[1:] if not a.startswith('--')]
+    ruta = argumentos[0] if argumentos else 'prueba.txt'
 
     try:
-        lista_de_tokens = analizar_archivo(ruta, reglas_lexicas, familia_patron)
-        arbol = analizar_sintaxis(lista_de_tokens)
-        print('\nAnálisis sintáctico exitoso. Árbol sintáctico:\n')
-        print(arbol.mostrar())
-        print('')
-
+        with open(ruta, 'r', encoding='utf-8') as archivo:
+            codigo = archivo.read().replace('\r\n', '\n')
     except FileNotFoundError:
         print("No se encontró el archivo '" + ruta + "'")
-    except ValueError as error:
-        # Error léxico (carácter no permitido)
-        print(error)
+        sys.exit(1)
+
+    try:
+        arbol = analizar_sintaxis(tokenizar(codigo, reglas_lexicas, familia_patron))
+        if '--arbol' in sys.argv:
+            print('\nAnálisis sintáctico exitoso. Árbol sintáctico:\n')
+            print(arbol.mostrar())
+            print('')
+        else:
+            imprimir_lineas(codigo)
+    except ValueError as error:                      # error léxico
+        imprimir_lineas(codigo, error, linea_lexica(codigo))
     except ErrorSintactico as error:
-        print(error)
+        imprimir_lineas(codigo, error)
