@@ -65,9 +65,44 @@ class AnalizadorSemantico:
         self.requisitos = requisitos or {}       # función -> {posición del parámetro: tipo que exige}
         self.usos_vistos = {}                    # función -> {posición: tipos con los que se usa}
         self.parametros_actuales = []            # nombres de los parámetros de la función en curso
+        self.retornos_param = {}                 # función -> por cada return: posición del parámetro que devuelve (o None)
+        self.globales_usadas = {}                # función -> variables globales que usa su cuerpo
+        self.llamadas_de = {}                    # función -> funciones que llama su cuerpo
+        self.llamadas_raiz = []                  # (función, línea, globales ya definidas) fuera de funciones
 
     def error(self, linea, mensaje):
         self.errores.append((linea, mensaje))
+
+    def registrar_global(self, nombre):
+        # Dentro de una función: anota si 'nombre' es una variable global
+        if not self.pila_funciones:
+            return
+        for i in range(len(self.tabla.ambitos) - 1, -1, -1):
+            if nombre in self.tabla.ambitos[i]:
+                if i == 0:
+                    self.globales_usadas.setdefault(self.pila_funciones[0], set()).add(nombre)
+                return
+
+    def revisar_llamadas_raiz(self):
+        # En R una función falla si usa una global que todavía no existe al llamarla
+        for nombre, clave, linea, definidas in self.llamadas_raiz:
+            visitadas, pila = set(), [clave]
+            while pila:
+                actual = pila.pop()
+                if actual in visitadas:
+                    continue
+                visitadas.add(actual)
+                via = '' if actual == clave else " (a través de '" + actual.split('@')[0] + "')"
+                for variable in sorted(self.globales_usadas.get(actual, ())):
+                    if variable not in definidas:
+                        self.error(linea, "la función '" + nombre + "' usa la variable '" + variable +
+                                   "', que todavía no está definida" + via)
+                for destino, clave_destino in sorted(self.llamadas_de.get(actual, ()), key=str):
+                    if destino not in definidas:
+                        self.error(linea, "la función '" + nombre + "' llama a '" + destino +
+                                   "', que todavía no está definida" + via)
+                    else:
+                        pila.append(clave_destino)
 
     def registrar_uso(self, nodo, tipo):
         # Si 'nodo' es un parámetro de la función en curso, anota qué tipo exige su uso
@@ -89,11 +124,31 @@ class AnalizadorSemantico:
                     resultado.setdefault(funcion, {})[posicion] = tipos[0]
         return resultado
 
+    def posicion_parametro(self, nodo):
+        # Si 'nodo' vale lo mismo que un parámetro de la función en curso (a, (a), f(a) con
+        # f devolviendo su parámetro) regresa la posición de ese parámetro; si no, None
+        if nodo.tipo == 'Agrupacion':
+            return self.posicion_parametro(nodo.hijos[0])
+        if nodo.tipo == 'Variable' and nodo.valor in self.parametros_actuales[-1]:
+            simbolo = self.tabla.buscar(nodo.valor)
+            if simbolo is not None and simbolo['tipo'] is None:
+                return self.parametros_actuales[-1].index(nodo.valor)
+        if nodo.tipo == 'Llamada':
+            devuelve = self.tipo_retorno.get(self.clave_de(nodo.valor))
+            if devuelve is not None and devuelve.startswith('param:'):
+                i = int(devuelve[6:])
+                if i < len(nodo.hijos):
+                    return self.posicion_parametro(nodo.hijos[i])
+        return None
+
     def tipos_de_retorno(self):
         # Tipo que devuelve cada función: solo si TODOS sus return dan el mismo tipo conocido
         resultado = {}
         for nombre, tipos in self.retornos_vistos.items():
-            if None not in tipos and len(set(tipos)) == 1:
+            posiciones = self.retornos_param.get(nombre, [])
+            if posiciones and None not in posiciones and len(set(posiciones)) == 1:
+                resultado[nombre] = 'param:' + str(posiciones[0])    # su tipo es el del argumento
+            elif None not in tipos and len(set(tipos)) == 1:
                 resultado[nombre] = tipos[0]
             elif None not in tipos and any(t.startswith('string') for t in tipos) \
                     and any(t.startswith('double') for t in tipos):
@@ -107,8 +162,9 @@ class AnalizadorSemantico:
         # Los cuerpos de funciones se revisan al final, cuando ya existen todas las
         # variables y funciones globales (una función puede usar algo definido después).
         while self.pendientes:
-            nombre, nodo = self.pendientes.pop(0)
-            self.cuerpo_funcion(nombre, nodo)
+            nombre, clave, nodo = self.pendientes.pop(0)
+            self.cuerpo_funcion(nombre, clave, nodo)
+        self.revisar_llamadas_raiz()
         self.errores = sorted(set(self.errores))
         return self.errores
 
@@ -128,6 +184,9 @@ class AnalizadorSemantico:
             t = self.expresion(nodo.hijos[0])
             if self.pila_funciones:
                 self.retornos_vistos.setdefault(self.pila_funciones[-1], []).append(t)
+                # ¿devuelve un parámetro tal cual?  return(a)
+                posicion = self.posicion_parametro(nodo.hijos[0])
+                self.retornos_param.setdefault(self.pila_funciones[-1], []).append(posicion)
         elif tipo == 'Bloque':
             for hijo in nodo.hijos:
                 self.sentencia(hijo)
@@ -156,6 +215,7 @@ class AnalizadorSemantico:
         # v[2] = valor
         variable, indice = destino.hijos
         simbolo = self.tabla.buscar(variable.valor)
+        self.registrar_global(variable.valor)
         if simbolo is None:
             self.error(variable.linea, "la variable '" + variable.valor + "' no está definida")
         elif simbolo['tipo'] == 'funcion':
@@ -164,6 +224,8 @@ class AnalizadorSemantico:
             self.error(variable.linea, "'" + variable.valor + "' es " + nombre_tipo(simbolo['tipo']) +
                        ", solo se puede asignar a una posición de un contenedor")
         else:
+            if simbolo['tipo'] == '?[]' and tipo_valor in ('double', 'string'):
+                simbolo['tipo'] = tipo_valor + '[]'      # v = c() toma el tipo de su primer elemento
             esperado = elemento_de(simbolo['tipo']) if simbolo['tipo'] else None
             if es_contenedor(tipo_valor):
                 self.error(linea, "a una posición solo se le puede asignar un double o un string")
@@ -180,19 +242,30 @@ class AnalizadorSemantico:
             if p in nombres[:i]:
                 self.error(parametros.hijos[i].linea, "el parámetro '" + p + "' está repetido")
         # Se anota ANTES de revisar el cuerpo para que la función se pueda llamar a sí misma
+        # Los tipos aprendidos se guardan por DEFINICIÓN (nombre@línea), no por nombre:
+        # dos funciones con el mismo nombre no se mezclan
+        clave = nombre + '@' + str(linea)
         self.tabla.declarar(nombre, 'funcion', linea, len(nombres))
+        self.tabla.ambitos[-1][nombre]['clave'] = clave
         if self.en_funcion > 0:
-            self.cuerpo_funcion(nombre, nodo)       # función dentro de función: de una vez
+            self.cuerpo_funcion(nombre, clave, nodo)       # función dentro de función: de una vez
         else:
-            self.pendientes.append((nombre, nodo))
+            self.pendientes.append((nombre, clave, nodo))
 
-    def cuerpo_funcion(self, nombre, nodo):
+    def clave_de(self, nombre):
+        # Definición a la que apunta 'nombre' en este momento (None si no es una función)
+        simbolo = self.tabla.buscar(nombre)
+        if simbolo is not None and simbolo['tipo'] == 'funcion':
+            return simbolo.get('clave')
+        return None
+
+    def cuerpo_funcion(self, nombre, clave, nodo):
         parametros, cuerpo = nodo.hijos
         self.tabla.entrar(nombre)
         for p in parametros.hijos:
             self.tabla.declarar(p.valor, None, p.linea)     # su tipo depende de quien llame
         self.en_funcion += 1
-        self.pila_funciones.append(nombre)
+        self.pila_funciones.append(clave)
         self.parametros_actuales.append([p.valor for p in parametros.hijos])
         for sentencia in cuerpo.hijos:
             self.sentencia(sentencia)
@@ -263,6 +336,7 @@ class AnalizadorSemantico:
                 self.error(nodo.linea, "'" + nodo.valor + "' es una función; para usarla escribe " +
                            nodo.valor + "(...)")
                 return None
+            self.registrar_global(nodo.valor)
             return simbolo['tipo']
 
         if tipo == 'Negativo':
@@ -300,7 +374,7 @@ class AnalizadorSemantico:
 
     def revisar_mixto(self, nodo, linea, quien):
         # f(...) cuyos return mezclan string y double: en R falla si devuelve el string
-        if nodo.tipo == 'Llamada' and self.tipo_retorno.get(nodo.valor) == 'mixto':
+        if nodo.tipo == 'Llamada' and self.tipo_retorno.get(self.clave_de(nodo.valor)) == 'mixto':
             self.error(linea, quien + " solo trabaja con double, pero '" + nodo.valor +
                        "' puede devolver string o double")
 
@@ -365,13 +439,23 @@ class AnalizadorSemantico:
         else:
             # cada argumento debe ser del tipo que la función exige a ese parámetro
             for i, t in enumerate(tipos_args):
-                exigido = self.requisitos.get(nodo.valor, {}).get(i)
+                exigido = self.requisitos.get(simbolo.get('clave'), {}).get(i)
                 if (t is not None and exigido and t != exigido
                         and not (exigido == 'double' and t in ('double[]', '?[]'))):
                     self.error(nodo.linea, "el argumento " + str(i + 1) + " de '" + nodo.valor +
                                "' debe ser " + exigido + ", pero se pasó " + nombre_tipo(t))
         if simbolo is not None and simbolo['tipo'] == 'funcion':
-            tipo = self.tipo_retorno.get(nodo.valor)    # lo que devuelve su return, si se sabe
+            if self.pila_funciones:
+                if nodo.valor in self.tabla.ambitos[0]:    # una función local no cuenta
+                    local = any(nodo.valor in a for a in self.tabla.ambitos[1:])
+                    if not local:
+                        self.llamadas_de.setdefault(self.pila_funciones[0], set()).add((nodo.valor, simbolo.get('clave')))
+            elif self.en_funcion == 0:
+                self.llamadas_raiz.append((nodo.valor, simbolo.get('clave'), nodo.linea, set(self.tabla.ambitos[0])))
+            tipo = self.tipo_retorno.get(simbolo.get('clave'))    # lo que devuelve su return, si se sabe
+            if tipo is not None and tipo.startswith('param:'):
+                posicion = int(tipo[6:])
+                return tipos_args[posicion] if posicion < len(tipos_args) else None
             return None if tipo == 'mixto' else tipo
         return None
 

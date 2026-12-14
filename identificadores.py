@@ -14,18 +14,18 @@ class Tokens:
             ('OP_OR', r'\|\||\|'),
             # Palabras reservadas
             # El \b es el limite de palabras
-            ('PR_IF', r'\bif\b'),
-            ('PR_ELSE', r'\belse\b'),
-            ('PR_FOR', r'\bfor\b'),
-            ('PR_IN', r'\bin\b'),
-            ('PR_RETURN', r'\breturn\b'),
-            ('PR_FUNCTION', r'\bfunction\b'),
+            ('PR_IF', r'\bif(?![\w.])'),
+            ('PR_ELSE', r'\belse(?![\w.])'),
+            ('PR_FOR', r'\bfor(?![\w.])'),
+            ('PR_IN', r'\bin(?![\w.])'),
+            ('PR_RETURN', r'\breturn(?![\w.])'),
+            ('PR_FUNCTION', r'\bfunction(?![\w.])'),
             ('PR_PRINT', r'\bprint(?=[ \t]*\()'),
             ('PR_LENGTH', r'\blength(?=[ \t]*\()'),
             # Contenedor y funciones
             # El ?= comprueba si el patrón está justo después de la posición actual
             ('CONTENEDOR', r'\bc(?=[ \t]*\()'),
-            ('FUNCION', r'[a-zA-Z_]\w*(?=[ \t]*\()'),
+            ('FUNCION', r'[a-zA-Z_][\w.]*(?=[ \t]*\()'),
             # Variable
             ('VARIABLE', r'[a-zA-Z_][a-z_A-Z.0-9]*'),
             # Simbolos
