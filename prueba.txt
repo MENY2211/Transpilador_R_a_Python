@@ -1,5 +1,2 @@
-suma = function(a , b){
-if (b == 0){
-return (a)}
-
-return (suma(a + 1, b - 1))}
+if(1 < 2){ y = 5 }
+print(y)

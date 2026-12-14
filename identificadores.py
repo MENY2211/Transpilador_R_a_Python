@@ -20,12 +20,12 @@ class Tokens:
             ('PR_IN', r'\bin\b'),
             ('PR_RETURN', r'\breturn\b'),
             ('PR_FUNCTION', r'\bfunction\b'),
-            ('PR_PRINT', r'\bprint(?=\()'),
-            ('PR_LENGTH', r'\blength(?=\()'),
+            ('PR_PRINT', r'\bprint(?=[ \t]*\()'),
+            ('PR_LENGTH', r'\blength(?=[ \t]*\()'),
             # Contenedor y funciones
             # El ?= comprueba si el patrón está justo después de la posición actual
-            ('CONTENEDOR', r'\bc(?=\()'),
-            ('FUNCION', r'[a-zA-Z_]\w*(?=\()'),
+            ('CONTENEDOR', r'\bc(?=[ \t]*\()'),
+            ('FUNCION', r'[a-zA-Z_]\w*(?=[ \t]*\()'),
             # Variable
             ('VARIABLE', r'[a-zA-Z_][a-z_A-Z.0-9]*'),
             # Simbolos

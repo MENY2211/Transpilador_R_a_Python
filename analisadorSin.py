@@ -49,6 +49,13 @@ def revisar_tipos_contenedor(elementos):
     return None
 
 
+def contar_comparaciones(nodo):
+    # Cuántas comparaciones (==, <, ...) hay dentro de una condición
+    if nodo.tipo == 'Comparacion':
+        return 1
+    return sum(contar_comparaciones(hijo) for hijo in nodo.hijos)
+
+
 # Nodo del árbol: tipo, valor opcional e hijos
 class Nodo:
 
@@ -77,6 +84,9 @@ class Parser:
 
     # Regla: las funciones aceptan de 0 a 2 argumentos
     MAX_ARGUMENTOS_FUNCION = 2
+
+    # Regla: un if solo puede tener 2 comparaciones
+    MAX_COMPARACIONES_IF = 2
 
     def __init__(self, tokens):
         # Los comentarios no le sirven al parser
@@ -230,6 +240,9 @@ class Parser:
         token_if = self.esperar('PR_IF', "'if'")
         self.esperar('PARENTESIS_IZQ', "'(' después de if")
         condicion = self.condicion()
+        if contar_comparaciones(condicion) > self.MAX_COMPARACIONES_IF:
+            self.error_en(token_if, "un if solo puede tener " + str(self.MAX_COMPARACIONES_IF) +
+                                    " comparaciones")
         self.esperar('PARENTESIS_DER', "')' para cerrar la condición del if")
         entonces = self.bloque()
         hijos = [condicion, entonces]
@@ -263,7 +276,16 @@ class Parser:
         return nodo
 
     def comparacion(self):
-        # Una comparación:  expresion COMPARADOR expresion
+        # Una comparación:  expresion COMPARADOR expresion  (o una condición entre paréntesis)
+        if self.familia_actual() == 'PARENTESIS_IZQ':
+            inicio = self.pos
+            try:
+                self.avanzar()
+                nodo = self.condicion()
+                self.esperar('PARENTESIS_DER', "')'")
+                return nodo
+            except ErrorSintactico:
+                self.pos = inicio      # no era una condición: es una expresión como (a + 1) > 2
         izquierda = self.expresion()
 
         token = self.actual()
@@ -307,6 +329,8 @@ class Parser:
         token = self.esperar('PR_PRINT', "'print'")
         self.esperar('PARENTESIS_IZQ', "'(' después de print")
         valor = self.expresion()
+        if self.familia_actual() == 'SEPARADOR':      # como en R, print no imprime varios valores
+            self.error_en(self.actual(), "'print' solo acepta 1 argumento")
         self.esperar('PARENTESIS_DER', "')' para cerrar print")
         return Nodo('Print', hijos=[valor], linea=token[2])
 
@@ -462,36 +486,36 @@ def linea_lexica(codigo):
 
 
 def imprimir_lineas(codigo, error=None, linea_error=None):
-    # Imprime  Línea N [OK] texto ; se detiene en la línea con error
+    # Sin error: Línea N [OK] texto ; con error: solo muestra la línea fallida
     lineas = codigo.split('\n')
     if error is not None and linea_error is None:
         coincidencia = re.search(r"línea (\d+)", str(error))
         linea_error = int(coincidencia.group(1)) if coincidencia else len(lineas)
 
+    if error is not None:
+        # con error solo se muestra la línea fallida (las anteriores no se marcan [OK])
+        texto = lineas[linea_error - 1].rstrip('\r').rstrip() if 0 < linea_error <= len(lineas) else ''
+        mensaje = str(error)
+        etapa = 'LÉXICO' if mensaje.startswith('Error léxico') else 'SINTÁCTICO'
+        if mensaje.startswith('Error sintáctico'):
+            mensaje = mensaje.split(': ', 1)[1]
+            # los "se esperaba..." salen solo como "Error sintáctico"
+            mensaje = 'Error sintáctico' if mensaje.startswith('se esperaba') else mensaje
+        print('\nERROR ' + etapa + ' EN LA LÍNEA ' + str(linea_error) + '\n')
+        print('  ' + str(linea_error).rjust(3) + ' | ' + texto)
+        print('        -> ' + mensaje)
+        print('\nEl análisis se detuvo en la etapa ' + ('léxica' if etapa == 'LÉXICO' else 'sintáctica') + '. Corrige este error para continuar con las siguientes etapas.\n')
+        return
+
     print('\nVERIFICACIÓN LÍNEA POR LÍNEA\n')
     total = 0
     for numero, texto in enumerate(lineas, 1):
-        if linea_error is not None and numero > linea_error:
-            break
         texto = texto.rstrip('\r').rstrip()
         if texto.strip() == '':
             continue
         total += not texto.strip().startswith('#')
-        if numero == linea_error:
-            print('Línea ' + str(numero).rjust(3) + '  ' + '[ERROR]'.ljust(9) + ' ' + texto)
-            mensaje = str(error)
-            if mensaje.startswith('Error sintáctico'):
-                mensaje = mensaje.split(': ', 1)[1]
-                # los "se esperaba..." salen solo como "Error sintáctico"
-                mensaje = 'Error sintáctico' if mensaje.startswith('se esperaba') else mensaje
-            print(' ' * 21 + '-> ' + mensaje)
-        else:
-            print('Línea ' + str(numero).rjust(3) + '  ' + '[OK]'.ljust(9) + ' ' + texto)
-
-    if error is None:
-        print('\nRESULTADO: correcto. ' + str(total) + ' líneas de código verificadas, sin errores.\n')
-    else:
-        print('\nEl análisis se detuvo en la línea ' + str(linea_error) + '.\n')
+        print('Línea ' + str(numero).rjust(3) + '  ' + '[OK]'.ljust(9) + ' ' + texto)
+    print('\nRESULTADO: correcto. ' + str(total) + ' líneas de código verificadas, sin errores.\n')
 
 
 # Uso:  python analisadorSin.py archivo.txt [--arbol]   (sin archivo usa prueba.txt)

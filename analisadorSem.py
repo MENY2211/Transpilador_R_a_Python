@@ -54,7 +54,7 @@ class TablaSimbolos:
 #  ANALIZADOR SEMÁNTICO: recorre el árbol del sintáctico
 # ==============================================================
 class AnalizadorSemantico:
-    def __init__(self, tipo_retorno=None):
+    def __init__(self, tipo_retorno=None, requisitos=None):
         self.tabla = TablaSimbolos()
         self.errores = []         # (línea, mensaje)
         self.en_funcion = 0       # >0 cuando estamos dentro del cuerpo de una función
@@ -62,9 +62,32 @@ class AnalizadorSemantico:
         self.tipo_retorno = tipo_retorno or {}   # función -> tipo que devuelve (de la pasada anterior)
         self.retornos_vistos = {}                # función -> tipos de sus return
         self.pila_funciones = []                 # función cuyo cuerpo se está revisando
+        self.requisitos = requisitos or {}       # función -> {posición del parámetro: tipo que exige}
+        self.usos_vistos = {}                    # función -> {posición: tipos con los que se usa}
+        self.parametros_actuales = []            # nombres de los parámetros de la función en curso
 
     def error(self, linea, mensaje):
         self.errores.append((linea, mensaje))
+
+    def registrar_uso(self, nodo, tipo):
+        # Si 'nodo' es un parámetro de la función en curso, anota qué tipo exige su uso
+        # (por ejemplo, si se suma con un número, debe recibir un número)
+        if tipo not in ('double', 'string') or not self.pila_funciones or nodo.tipo != 'Variable':
+            return
+        nombres = self.parametros_actuales[-1]
+        simbolo = self.tabla.buscar(nodo.valor)
+        if nodo.valor in nombres and simbolo is not None and simbolo['tipo'] is None:
+            usos = self.usos_vistos.setdefault(self.pila_funciones[-1], {})
+            usos.setdefault(nombres.index(nodo.valor), []).append(tipo)
+
+    def requisitos_aprendidos(self):
+        # Tipo que exige cada parámetro: solo si TODOS sus usos piden el mismo tipo
+        resultado = {}
+        for funcion, por_posicion in self.usos_vistos.items():
+            for posicion, tipos in por_posicion.items():
+                if len(set(tipos)) == 1:
+                    resultado.setdefault(funcion, {})[posicion] = tipos[0]
+        return resultado
 
     def tipos_de_retorno(self):
         # Tipo que devuelve cada función: solo si TODOS sus return dan el mismo tipo conocido
@@ -72,6 +95,9 @@ class AnalizadorSemantico:
         for nombre, tipos in self.retornos_vistos.items():
             if None not in tipos and len(set(tipos)) == 1:
                 resultado[nombre] = tipos[0]
+            elif None not in tipos and any(t.startswith('string') for t in tipos) \
+                    and any(t.startswith('double') for t in tipos):
+                resultado[nombre] = 'mixto'      # devuelve texto y números según el caso
         return resultado
 
     # ---------------- programa y sentencias ----------------
@@ -144,7 +170,7 @@ class AnalizadorSemantico:
             elif esperado and tipo_valor and tipo_valor != esperado:
                 self.error(linea, "'" + variable.valor + "' es un contenedor de " + esperado +
                            " pero se le asigna un " + tipo_valor)
-        self.revisar_indice(indice)
+        self.revisar_indice(indice, asignacion=True)
 
     # ---------------- funciones ----------------
     def definir_funcion(self, nombre, nodo, linea):
@@ -167,8 +193,10 @@ class AnalizadorSemantico:
             self.tabla.declarar(p.valor, None, p.linea)     # su tipo depende de quien llame
         self.en_funcion += 1
         self.pila_funciones.append(nombre)
+        self.parametros_actuales.append([p.valor for p in parametros.hijos])
         for sentencia in cuerpo.hijos:
             self.sentencia(sentencia)
+        self.parametros_actuales.pop()
         self.pila_funciones.pop()
         self.en_funcion -= 1
         self.tabla.salir()
@@ -188,6 +216,8 @@ class AnalizadorSemantico:
             return
         izq = self.expresion(nodo.hijos[0])
         der = self.expresion(nodo.hijos[1])
+        self.registrar_uso(nodo.hijos[0], der)
+        self.registrar_uso(nodo.hijos[1], izq)
         if es_contenedor(izq) or es_contenedor(der):
             self.error(nodo.linea, "no se puede comparar un contenedor completo; compara una posición, "
                                    "por ejemplo v[1]")
@@ -201,6 +231,7 @@ class AnalizadorSemantico:
         if rango.tipo == 'Rango':
             for extremo in rango.hijos:
                 t = self.expresion(extremo)
+                self.registrar_uso(extremo, 'double')
                 if t is not None and t != 'double':
                     self.error(rango.linea, "los extremos del rango deben ser double, no " + nombre_tipo(t))
             tipo_variable = 'double'
@@ -237,14 +268,20 @@ class AnalizadorSemantico:
         if tipo == 'Negativo':
             t = self.expresion(nodo.hijos[0])
             self.exigir_double(t, nodo.linea, "el signo '-'")
-            return 'double'
+            self.registrar_uso(nodo.hijos[0], 'double')
+            return t if es_contenedor(t) else 'double'       # -v sigue siendo contenedor
 
         if tipo == 'Operacion':
             izq = self.expresion(nodo.hijos[0])
             der = self.expresion(nodo.hijos[1])
+            self.revisar_mixto(nodo.hijos[0], nodo.linea, "el operador '" + nodo.valor + "'")
+            self.revisar_mixto(nodo.hijos[1], nodo.linea, "el operador '" + nodo.valor + "'")
             self.exigir_double(izq, nodo.linea, "el operador '" + nodo.valor + "'")
             self.exigir_double(der, nodo.linea, "el operador '" + nodo.valor + "'")
-            return 'double'
+            self.registrar_uso(nodo.hijos[0], 'double')
+            self.registrar_uso(nodo.hijos[1], 'double')
+            # como en R, operar un contenedor de números con otro valor da otro contenedor
+            return 'double[]' if es_contenedor(izq) or es_contenedor(der) else 'double'
 
         if tipo == 'Indice':
             return self.indice(nodo)
@@ -261,8 +298,14 @@ class AnalizadorSemantico:
 
         return None
 
+    def revisar_mixto(self, nodo, linea, quien):
+        # f(...) cuyos return mezclan string y double: en R falla si devuelve el string
+        if nodo.tipo == 'Llamada' and self.tipo_retorno.get(nodo.valor) == 'mixto':
+            self.error(linea, quien + " solo trabaja con double, pero '" + nodo.valor +
+                       "' puede devolver string o double")
+
     def exigir_double(self, tipo, linea, quien):
-        if tipo is None or tipo == 'double':
+        if tipo is None or tipo in ('double', 'double[]', '?[]'):
             return
         self.error(linea, quien + " solo trabaja con double, pero se encontró " + nombre_tipo(tipo))
 
@@ -278,8 +321,15 @@ class AnalizadorSemantico:
             return None
         return elemento_de(t)
 
-    def revisar_indice(self, posicion):
+    def revisar_indice(self, posicion, asignacion=False):
+        # posición literal: debe ser entero (no 1.5); al asignar tampoco puede ser negativa
+        # (leer v[-1] sí se permite, como en R)
+        if posicion.tipo == 'Double' and '.' in str(posicion.valor):
+            self.error(posicion.linea, "la posición dentro de [ ] debe ser un entero, no " + str(posicion.valor))
+        if asignacion and posicion.tipo == 'Negativo' and posicion.hijos[0].tipo == 'Double':
+            self.error(posicion.linea, "la posición dentro de [ ] no puede ser negativa al asignar")
         t = self.expresion(posicion)
+        self.registrar_uso(posicion, 'double')
         if t is not None and t != 'double':
             self.error(posicion.linea, "la posición dentro de [ ] debe ser double, no " + nombre_tipo(t))
 
@@ -302,8 +352,8 @@ class AnalizadorSemantico:
         return base + '[]'
 
     def llamada(self, nodo):
-        for argumento in nodo.hijos:
-            self.expresion(argumento)       # se revisan siempre (variables no definidas, tipos...)
+        # se revisan siempre (variables no definidas, tipos...)
+        tipos_args = [self.expresion(argumento) for argumento in nodo.hijos]
         simbolo = self.tabla.buscar(nodo.valor)
         if simbolo is None:
             self.error(nodo.linea, "la función '" + nodo.valor + "' no está definida")
@@ -312,22 +362,31 @@ class AnalizadorSemantico:
         elif simbolo['parametros'] != len(nodo.hijos):
             self.error(nodo.linea, "la función '" + nodo.valor + "' recibe " + str(simbolo['parametros']) +
                        " argumento(s) pero se llamó con " + str(len(nodo.hijos)))
+        else:
+            # cada argumento debe ser del tipo que la función exige a ese parámetro
+            for i, t in enumerate(tipos_args):
+                exigido = self.requisitos.get(nodo.valor, {}).get(i)
+                if (t is not None and exigido and t != exigido
+                        and not (exigido == 'double' and t in ('double[]', '?[]'))):
+                    self.error(nodo.linea, "el argumento " + str(i + 1) + " de '" + nodo.valor +
+                               "' debe ser " + exigido + ", pero se pasó " + nombre_tipo(t))
         if simbolo is not None and simbolo['tipo'] == 'funcion':
-            return self.tipo_retorno.get(nodo.valor)    # lo que devuelve su return, si se sabe
+            tipo = self.tipo_retorno.get(nodo.valor)    # lo que devuelve su return, si se sabe
+            return None if tipo == 'mixto' else tipo
         return None
 
 
 def analizar_semantica(arbol):
-    # Se revisa varias veces: cada pasada aprende qué tipo devuelve cada función
-    # y la siguiente lo usa. Se detiene cuando ya no cambia nada.
-    retornos = {}
+    # Se revisa varias veces: cada pasada aprende qué tipo devuelve cada función y qué tipo
+    # exige cada parámetro, y la siguiente lo usa. Se detiene cuando ya no cambia nada.
+    retornos, requisitos = {}, {}
     for _ in range(5):
-        analizador = AnalizadorSemantico(retornos)
+        analizador = AnalizadorSemantico(retornos, requisitos)
         errores = analizador.analizar(arbol)
-        nuevos = analizador.tipos_de_retorno()
-        if nuevos == retornos:
+        nuevos = (analizador.tipos_de_retorno(), analizador.requisitos_aprendidos())
+        if nuevos == (retornos, requisitos):
             break
-        retornos = nuevos
+        retornos, requisitos = nuevos
     return errores
 
 
